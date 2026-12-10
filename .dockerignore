@@ -1,0 +1,62 @@
+# Everything the image build does not need. The build (bash build.sh --archs=...) reads the
+# port sources (af3/ af2/ ef2/ msap/ mfold/ bioemu2/ rfd4p/), plm/, omm/ (af2's relax) and
+# cpp/ (the featuriser submodule) - none of those may be listed here.
+
+# version control and repository metadata
+.git
+**/.git
+.gitignore
+.gitmodules
+.github
+AGENT.md
+CLAUDE.md
+CONTAINER.md
+Dockerfile
+.dockerignore
+
+# documentation, development notes, benchmarks, training (not needed to build or run)
+docs/
+dev/
+bench/
+grad/
+
+# LocalFold's server-side tooling and the Colab one-step setup
+served.py
+gate_baseline.py
+colab_setup.sh
+
+# fixtures: only the AF3 example jobs are shipped (as /opt/localfold/examples/af3-jobs)
+fixtures/*
+!fixtures/af3-jobs/
+
+# build artifacts (build.sh's outputs and the caches a checkout may keep beside the code)
+cf-*
+*.o
+*.stamp
+*.building
+*.featurised/
+*.featurised-gen/
+cpp/featurise/featurise
+cpp/featurise/*-featurise
+cpp/featurise/chem-probe
+cpp/featurise/resolve-templates
+cpp/featurise/fetch-weights
+cpp/featurise/msa-search
+cpp/featurise/standalone.o
+cpp/rfd4p/featurise/assign-probe
+cpp/rfd4p/featurise/superpose-probe
+omm/nbtest
+omm/omm-md
+omm/omm-relax
+omm/openmm/lib/
+model-*
+/af3am-*
+/ccd
+/oracle-dumps
+/.rfd4p-gate/
+/weights/
+/work/
+.localfold-fetch.lock
+/.fetch.lock
+__pycache__/
+.ipynb_checkpoints/
