@@ -1,5 +1,12 @@
 # colabfold-cuda
 
+<!-- Added by Biomni -->
+**Experimental AF3-ReD port:** optional native repulsive bias is described in
+[`README_AF3_RED.md`](README_AF3_RED.md). Ordinary single-seed inference remains
+supported with bias disabled or zero weight. CPU tests passed; CUDA build and
+GPU inference for this feature are not yet validated. See `RED_NOTICE.md` and
+`RED_LICENSE` for the adapted code's attribution and non-commercial/share-alike terms.
+
 Protein structure prediction on an NVIDIA GPU: AlphaFold 2, AlphaFold 3 and the models built on it, ESMFold2
 and BioEmu2, as native CUDA programs. Each model is one command at the top of the checkout (`./cf-af3`, `./cf-af2`,
 `./cf-ef2`, ...). You give it a sequence or an AlphaFold 3 job file and it writes a structure with its confidence

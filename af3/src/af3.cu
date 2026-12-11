@@ -315,6 +315,30 @@ static int foldMain(int argc, char** argv) {
   } else {
     seedList.push_back(seed);
   }
+  // Added by Biomni: history is strictly per input/job and exists only for
+  // ACTIVE bias. Ordinary and zero-weight single-seed folds bypass all ReD
+  // restrictions, layout work, allocations, scheduling changes and kernels.
+  std::unique_ptr<af3red::History> redHistory;
+  if (diffusion.red.active()) {
+    try {
+      const std::string canonical = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+      const std::string error = af3red::validateRun(diffusion.red, canonical, seedList.size(), mg::WORLD,
+        diffusion.geometric, diffusion.exponential, diffusion.multistep, diffusion.churn,
+        diffusion.splitAt != 0, !diffusion.motifFile.empty(), SAMPLER_SIGMA_MAX != 0, diffusion.stepScale != 0);
+      if (!error.empty()) throw std::runtime_error(error);
+      if (samples < 1 || steps < 1) throw std::runtime_error("AF3-ReD: --samples and --steps must be positive");
+      const int n = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
+      for (const char* field : {"batch.refAtomNameChars", "batch.asymId", "batch.residueOfToken",
+                               "batch.isRna", "batch.isDna", "batch.seqMask", "batch.predDenseAtomMask"})
+        if (!M.has(field)) throw std::runtime_error(std::string("AF3-ReD: missing input field ") + field);
+      auto layout = af3red::makeLayout(n, dense, M.f("batch.predDenseAtomMask"), M.i("batch.refAtomNameChars"),
+        M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId"), M.i("batch.residueOfToken"),
+        M.i("batch.isRna"), M.i("batch.isDna"), M.f("batch.seqMask"), diffusion.red);
+      redHistory = std::make_unique<af3red::History>(diffusion.red, std::move(layout));
+      printf("AF3-ReD: enabled, weight %.6g sigma %.6g; %zu sequential seeds, %d samples per seed\n",
+             diffusion.red.weight, diffusion.red.sigma, seedList.size(), samples);
+    } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+  }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
   printf("loaded %zu entries in %.1f s; %d tokens\n", M.index.size(),
          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(),
@@ -528,7 +552,10 @@ static int foldMain(int argc, char** argv) {
   // an AF3 dump - every seed's trunk is the same trunk, and it is run once for all of them as before.
   std::vector<std::vector<uint64_t>> seedGroups;
   // (several GPUs keep one trunk: their ranks are dealt out of the trunk's pair once it is done - not yet a trunk a seed)
-  if ((t.drawn || mcPossible) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
+  // Added by Biomni: active ReD must finish a seed AND its confidence heads
+  // before the next seed. Null history leaves the original batching unchanged.
+  if (redHistory || ((t.drawn || mcPossible) && mg::WORLD == 1))
+    for (uint64_t s : seedList) seedGroups.push_back({ s });
   else seedGroups.push_back(seedList);
   const int G = (int)seedGroups.size();
   if (G > 1) printf("trunk: one a seed (%d seeds), each drawing its own MSA rows\n", G);
@@ -923,9 +950,26 @@ static int foldMain(int argc, char** argv) {
       }
       if (dopt.motifSlots.size() < 3) { fprintf(stderr, "--motif=%s: %zu atoms, a fit needs 3\n", dopt.motifFile.c_str(), dopt.motifSlots.size()); return 1; }
     }
-    std::vector<float> xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
-      return (const float*)denoiseStep(df, noisy, tHat, dLevel);
-    }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt) : std::vector<float>();
+    // Added by Biomni: persistent host history, seed-local independent CUDA
+    // buffers. Keep the new force kernels OUTSIDE the captured denoiser graph.
+    std::unique_ptr<af3red::DeviceBias> redDevice;
+    std::vector<std::vector<float>> redPlddt;
+    std::vector<float> xs;
+    try {
+      if (redHistory) {
+        redDevice = std::make_unique<af3red::DeviceBias>(*redHistory, NS, STREAM);
+        redPlddt.reserve(cn);
+      }
+      xs = NS ? sample(steps, mySeeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
+        return (const float*)denoiseStep(df, noisy, tHat, dLevel);
+      }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, dopt,
+         redDevice.get()) : std::vector<float>();
+    } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+    // Added by Biomni: observable call-site coverage for the GPU regression;
+    // this counts launched force steps, not a measured gradient norm.
+    if (redDevice) printf("AF3-ReD: seed %llu force_steps=%d references=%d\n",
+      (unsigned long long)seedGroups[gi][0], redDevice->appliedSteps(), redDevice->histories());
+    redDevice.reset();
     if (dealt) {
       const size_t per = mask.size() * 3;
       mg::Shared& xS = mg::shared("sh.xs", perBatch * per * 4);
@@ -1184,6 +1228,9 @@ static int foldMain(int argc, char** argv) {
         }
       }
       confMs += ms(s1, clock());
+      // Added by Biomni: all first-seed samples, not the ranking winner,
+      // determine the fixed mean-CA-pLDDT mask for subsequent seeds.
+      if (redHistory) redPlddt.push_back(ck.plddt);
       auto d = std::make_unique<SampleDone>();
       d->ck = std::move(ck); d->xk = std::move(xk); d->sd = sd; d->sk = sk; d->k = k;
       if (many) {
@@ -1217,6 +1264,16 @@ static int foldMain(int argc, char** argv) {
         bestScore = dp->score; best = dp->sk; bestSeed = dp->sd; conf = std::move(dp->ck); x = std::move(dp->xk); bestSS = dp->ss;
         bestContact = contact;           // (its own trunk's: one a seed)
       }
+    }
+    // Added by Biomni: commit history only once the seed's complete sample
+    // batch and confidence results are available; never within that batch.
+    if (redHistory) {
+      try { redHistory->finishSeed(xs, redPlddt); }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+      printf("AF3-ReD: seed %llu complete; stored %zu samples, %zu admitted references, %zu selected CAs\n",
+             (unsigned long long)seedGroups[gi][0], redHistory->accepted.size(),
+             (size_t)std::count(redHistory->accepted.begin(), redHistory->accepted.end(), 1),
+             (size_t)std::count(redHistory->layout.selected.begin(), redHistory->layout.selected.end(), 1));
     }
     }
     for (auto& name : pending) {

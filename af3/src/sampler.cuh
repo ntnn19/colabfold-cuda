@@ -5,6 +5,8 @@
 #include "diffusion.cuh"
 #include "../../cpp/af3/src/rigid.cuh"
 #include "frames.cuh"
+// Added by Biomni: opt-in AF3-ReD sampling; no Python/JAX inference dependency.
+#include "red_cuda.cuh"
 #include <random>
 #include <condition_variable>
 #include <deque>
@@ -318,6 +320,8 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
 // (webgpu/af3/fold.js DIFFUSION_DEFAULTS): 200 Euler steps' ligand geometry at 25, level elsewhere (docs/AF3.md).
 // --update=euler --schedule=karras is AlphaFold 3's own sampler, for an oracle comparison.
 struct DiffusionOptions {
+  // Added by Biomni: copied with the existing per-job sampler defaults.
+  af3red::Options red;
   bool geometric = true, exponential = true, churn = true;
   bool multistep = false;      // exponential with DPM-Solver++ 2M's extrapolation from the previous prediction
   double multistepBelow = 1e30;  // ...only at steps whose noise level (A) is below this; plain exponential above
@@ -336,6 +340,12 @@ struct DiffusionOptions {
 // a DiffusionOptions flag, read into `o`: 1 taken, 0 not one of these, -1 refused (its value named on stderr) - the
 // caller fails the fold, or on a server the job, never the process
 inline int diffusionFlag(const char* f, DiffusionOptions& o) {
+  // Added by Biomni: strict ReD parsing, shared by cold and served jobs.
+  std::string redError;
+  if (int r = af3red::parseFlag(f, o.red, redError)) {
+    if (r < 0) fprintf(stderr, "%s\n", redError.c_str());
+    return r;
+  }
   bool bad = false;
   auto value = [&](const char* name, const char* a, const char* b, bool& set) {
     const size_t n = strlen(name);
@@ -391,7 +401,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                  double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
                                  double stepScale = 1.5,
                                  const std::function<void(const std::vector<float>&)>& onLevels = {},
-                                 const DiffusionOptions& opt = {}) {
+                                 // Added by Biomni: null for the untouched ordinary/zero-weight path.
+                                 const DiffusionOptions& opt = {}, af3red::DeviceBias* red = nullptr) {
   int ns = (int)seeds.size();
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
   // a model's own EDM constants where its dialect carries them (boltz2)
@@ -511,6 +522,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                                           atoms, atoms * ns);
     else
       eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, (float)coef, all3);
+    // Added by Biomni: evaluate the bias on noisy coordinates, at the NEXT
+    // scheduled noise (not tHat), using the same signed timestep as ReD.
+    // The driver permits this only with AF3's Euler/Karras sampler.
+    if (red) red->apply(dNoisy, dX, level, stepScale * (level - tHat));
   }
   return download(dX, all3);
 }
