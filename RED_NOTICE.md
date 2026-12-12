@@ -51,7 +51,24 @@ but users must obtain and use parameters in compliance with their terms.
 
 ## Validation status
 
-CPU numerical/reference comparisons and CPU history/options tests passed.
-CUDA compilation, kernel execution and real AF3 inference have **not** been
-performed for this port. This is not an official AF3-ReD or ColabFold release
-and makes no claim of endorsed equivalence, biological accuracy or performance.
+The current standalone v2 CPU regression suites and CUDA synthetic bias and
+sampler suites passed, including NVIDIA Compute Sanitizer memory checks.
+Real AF3 inference, CRBN comparison and prediction-level vanilla parity have
+**not** been established. See the v2 validation ledger for the full application
+build outcome. This is not an official AF3-ReD or ColabFold release and makes no
+claim of endorsed equivalence, biological accuracy or performance.
+
+## Compatibility additions
+
+`red_compat_sampler.h` and `red_compat_sampler.cuh` adapt the supplied AF3
+diffusion sampling mathematics under CC BY-NC-SA 4.0, with the AF3-ReD
+attribution above. New independent numerical tests retain their individual
+file notices.
+
+`red_compat_rng.h` includes separately attributed Apache-2.0 algorithms from
+JAX 0.9.1, Haiku 0.0.16 and OpenXLA. The source pins, hashes, default key-mode
+assumptions and known-answer vectors are recorded in `RED_COMPAT_PROVENANCE.md`.
+The Apache-2.0 license text is retained in `RED_COMPAT_APACHE_LICENSE`.
+No runtime dependencies on those frameworks are introduced. Read the
+individual file notices; the PRNG's Apache license does not relicense the
+CC BY-NC-SA mathematical sampling adaptations.

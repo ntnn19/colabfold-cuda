@@ -102,15 +102,20 @@ struct History {
     }
     if (!rounds) {
       // Fixed mask from the mean CA pLDDT across the FIRST seed's samples.
+      // Added by Biomni: bias.create_plddt_mask reduces float32 confidence
+      // outputs in float32, then compares to a float32 scalar cutoff. Using
+      // double here can admit a CA whose reference mean rounds to the cutoff,
+      // changing the frozen fit/force mask for all subsequent seeds.
       auto selected=layout.selected;
       for (int t=0;t<layout.tokens;++t) if (selected[t]) {
-        double mean=0;
+        float mean=0;
         for (size_t s=0;s<n;++s) {
           const float value=plddt[s][layout.caSlot[t]];
           if (!std::isfinite(value)) throw std::runtime_error("AF3-ReD: non-finite CA pLDDT");
           mean+=value;
         }
-        if (!(mean/n>options.plddtMin)) selected[t]=0;
+        mean/=static_cast<float>(n);
+        if (!(mean>static_cast<float>(options.plddtMin))) selected[t]=0;
       }
       if (std::count(selected.begin(),selected.end(),1)<3)
         throw std::runtime_error("AF3-ReD: fewer than three selected CAs pass first-seed mean pLDDT; lower --plddt-min");

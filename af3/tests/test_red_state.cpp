@@ -172,6 +172,31 @@ void first_seed_mean_threshold_and_atomic_history() {
     check(history.layout.selected==frozen,"later confidence must not refilter");
 }
 
+void first_seed_float32_rounding_and_cutoff() {
+    Fixture f;
+    for (int samples:{3,5}) {
+        af3red::Options o; o.plddtMin=60;
+        af3red::History history(o,f.layout(o));
+        std::vector<std::vector<float>> full(samples,f.full());
+        std::vector<std::vector<float>> confidence(samples,f.confidence(90));
+        for (int s=0;s<samples;++s) confidence[s][f.slots[0]]=60.f;
+        confidence.back()[f.slots[0]]=std::nextafter(60.f,std::numeric_limits<float>::infinity());
+        history.finishSeed(batch(full),confidence);
+        check(!history.layout.selected[0] && !history.layout.chain[0],
+              "float32 mean equal to threshold excludes rounded-up double mean");
+        check(history.layout.selected[1],"other confident CAs unchanged");
+        const auto frozen=history.layout.selected;
+        history.finishSeed(f.full(),{f.confidence(100)});
+        check(history.layout.selected==frozen,"rounded mask is frozen after first seed");
+    }
+    af3red::Options o; o.plddtMin=std::nextafter(60.,-std::numeric_limits<double>::infinity());
+    af3red::History history(o,f.layout(o));
+    auto confidence=f.confidence();
+    confidence[f.slots[0]]=60.f;
+    history.finishSeed(f.full(),{confidence});
+    check(!history.layout.selected[0],"cutoff comparison uses confidence dtype, not double");
+}
+
 void admission_uses_first_seed_only_and_final_coordinates() {
     Fixture f;
     af3red::Options o; o.cutRmsd=.5;
@@ -262,6 +287,7 @@ int main() {
         run("layout_exact_ca_and_runtime_dense",layout_exact_ca_and_runtime_dense);
         run("chain_labels_and_exclusions",chain_labels_and_exclusions);
         run("first_seed_mean_threshold_and_atomic_history",first_seed_mean_threshold_and_atomic_history);
+        run("first_seed_float32_rounding_and_cutoff",first_seed_float32_rounding_and_cutoff);
         run("admission_uses_first_seed_only_and_final_coordinates",admission_uses_first_seed_only_and_final_coordinates);
         run("cut_zero_and_unrestricted",cut_zero_and_unrestricted);
         run("refusals_and_finite_checks",refusals_and_finite_checks);

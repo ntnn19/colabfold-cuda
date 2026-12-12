@@ -77,6 +77,14 @@ int main() {
         self.assertIn("redDevice->appliedSteps()", DRIVER)
         self.assertIn("redDevice->histories()", DRIVER)
 
+    def test_native_randomness_warning_is_active_path_only(self):
+        active = DRIVER.index("if (diffusion.red.active())")
+        warning = DRIVER.index("native diffusion/MSA random streams are not JAX-compatible")
+        end = DRIVER.index('setAdaMode(', active)
+        self.assertLess(active, warning)
+        self.assertLess(warning, end)
+        self.assertIn("(including --msa-draw=pass)", DRIVER[warning:end])
+
     def test_incremental_build_includes_new_headers(self):
         build = (ROOT / "build.sh").read_text()
         self.assertIn('"$here"/af3/src/*.h', build)

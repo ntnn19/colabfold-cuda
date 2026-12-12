@@ -2,7 +2,7 @@
 """Independent CPU parity against functions extracted from an original ReD file.
 
 Run: python3 af3/tests/test_red_reference.py --reference /path/to/original/bias.py
-Only five named function definitions are compiled; module imports/top-level code
+Only six named function definitions are compiled; module imports/top-level code
 are never executed. NumPy replaces jnp. No reference source is bundled/copied.
 All coordinates below are synthetic numerical fixtures, not biological results.
 The seeded stress cases are reproducible synthetic tests.
@@ -23,7 +23,8 @@ import unittest
 import numpy as np
 
 
-FUNCTIONS = {"kabsch_align", "smooth_diffs", "broadcast_mask", "bias_grad", "get_rmsd"}
+FUNCTIONS = {"kabsch_align", "smooth_diffs", "broadcast_mask", "bias_grad", "get_rmsd",
+             "create_plddt_mask"}
 BASE = np.array([
     [0, 0, 0], [1, 0, 0], [0, 2, 0], [0, 0, 3],
     [1, 2, 3], [-1, 1, .5], [2, -1, 1], [.5, 3, -2],
@@ -37,7 +38,7 @@ def load_reference(path):
     functions = [node for node in tree.body
                  if isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS]
     if {node.name for node in functions} != FUNCTIONS or len(functions) != len(FUNCTIONS):
-        raise ValueError("Reference must define exactly the five requested functions")
+        raise ValueError("Reference must define exactly the six requested functions")
     # Annotation evaluation is suppressed, but function bodies are unchanged.
     module = ast.Module(body=functions, type_ignores=[])
     ast.fix_missing_locations(module)
@@ -69,6 +70,10 @@ class Bridge:
             f, f, u, ctypes.c_int, u, i, ctypes.c_int, ctypes.c_int,
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, f]
         self.library.red_gradient.restype = None
+        self.library.red_confidence_masks.argtypes = [
+            f, i, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            ctypes.c_double, u]
+        self.library.red_confidence_masks.restype = ctypes.c_int
 
     def fit(self, current, reference, selected):
         rotation = np.empty((3, 3), dtype=np.float64)
@@ -94,6 +99,17 @@ class Bridge:
             sigma, weight, noise, tmin, result)
         return result
 
+    def confidence_masks(self, plddt, slots, threshold):
+        plddt = np.ascontiguousarray(plddt, dtype=np.float32)
+        rounds, samples, tokens, dense = plddt.shape
+        ca_slots = np.ascontiguousarray(np.arange(tokens) * dense + slots, dtype=np.int32)
+        result = np.empty((rounds, tokens), dtype=np.uint8)
+        status = self.library.red_confidence_masks(
+            plddt, ca_slots, rounds, samples, tokens, dense, threshold, result)
+        if status:
+            raise RuntimeError("Native history rejected confidence-mask fixture")
+        return result.astype(bool)
+
 
 def dense_coordinates(ca, dense):
     """Vary CA slots and real-atom masks, including holes and dense != 24."""
@@ -113,6 +129,46 @@ class ReferenceTests(unittest.TestCase):
     metrics = {}
     parity_cases = 0
     fit_cases = 0
+
+    def confidence_fixture(self, samples, dense=24):
+        tokens = len(BASE)
+        slots = (np.arange(tokens) * 5 + dense - 1) % dense
+        names = np.zeros((tokens, dense, 4), dtype=np.int32)
+        names[np.arange(tokens), slots] = [35, 33, 0, 0]
+        confidence = np.full((samples, tokens, dense), 99., dtype=np.float32)
+        confidence[:, np.arange(tokens), slots] = 90.
+        return slots, names, confidence
+
+    def test_float32_first_seed_confidence_mask(self):
+        # At five samples, even one representable increment above 60 rounds
+        # back to exactly 60 in the reference's float32 mean. Double averaging
+        # incorrectly includes the residue and changes every later seed's fit.
+        for samples in (3, 5):
+            for dense in (7, 24, 31):
+                with self.subTest(samples=samples, dense=dense):
+                    slots, names, confidence = self.confidence_fixture(samples, dense)
+                    confidence[:, 3:, :] = 60.
+                    confidence[-1, 3, slots[3]] = np.nextafter(np.float32(60), np.float32(np.inf))
+                    confidence[-1, 4, slots[4]] = np.nextafter(np.float32(60), np.float32(-np.inf))
+                    confidence[:, 5, slots[5]] = 61.
+                    expected = REFERENCE["create_plddt_mask"](
+                        {"ref_atom_name_chars": names}, {"predicted_lddt": confidence}, 60.)
+                    np.testing.assert_array_equal(
+                        expected, [True, True, True, False, False, True, False, False])
+                    actual = BRIDGE.confidence_masks(confidence[None], slots, 60.)[0]
+                    np.testing.assert_array_equal(actual, expected)
+
+    def test_float32_confidence_threshold_and_frozen_mask(self):
+        slots, names, confidence = self.confidence_fixture(5)
+        confidence[:, 3:, :] = 60.
+        # A Python float cutoff is compared in float32 by NumPy for this input.
+        threshold = float(np.nextafter(60., -np.inf))
+        expected = REFERENCE["create_plddt_mask"](
+            {"ref_atom_name_chars": names}, {"predicted_lddt": confidence}, threshold)
+        later = np.full_like(confidence, 100.)
+        actual = BRIDGE.confidence_masks(np.stack([confidence, later]), slots, threshold)
+        np.testing.assert_array_equal(actual[0], expected)
+        np.testing.assert_array_equal(actual[1], expected)
 
     def close(self, kind, actual, expected, atol=2e-6, rtol=2e-6):
         actual, expected = np.asarray(actual), np.asarray(expected)

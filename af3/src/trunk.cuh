@@ -5,6 +5,8 @@
 #include "sharded.cuh"
 #include "constraints.cuh"
 #include "../../cpp/featurise/msa_draw.h"
+#include "red_compat_msa.h"
+#include "red_compat_trace.h"
 
 // which rows a trunk pass reads (cpp/featurise/msa_draw.h, shared/af3/msa-draw.js): "slot", every fold's default -
 // AF3's fresh draw every pass (chai-1: its prefix), each chain's gaps in a drawn row then filled from that chain's own
@@ -393,6 +395,7 @@ struct Trunk {
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): the featuriser's whole pool (P rows) stays on the host and
   // each pass's S rows are widened into msaRows/deletion/msaMask, which the trunk owns
   int P = 0; bool drawn = false; std::string drawMode; uint64_t drawSeed = 0;
+  bool compat = false; std::string compatTrace; int compatGroup = 0;
   // the most rows a pass can read (S after the draw rules: the whole pool for protenix's count, chai-1's up to 16,384) -
   // every MSA-side memory choice is made against it, once: decided on a pass's own S, protenix's count (1 to P afresh each
   // pass) let a small early pass take a whole-rows lever whose room a later, larger one then lacked (Mol-1 on a GH200)
@@ -611,8 +614,11 @@ __global__ void outerMaskK(const float* __restrict__ seq, float* __restrict__ pm
 // wantPair16: the fold will hold its pair in bf16 where every stack takes it (af3.cu's want16) - allocated so here, never
 // as an f32 pair first: that pair was 24.5 GB at 6,916 tokens, a transient peak, and 51 GB at 10,000 does not allocate
 inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vector<int>* slotSrc = nullptr);
-inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false, const float* targetFeatDev = nullptr) {
+inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 = false,
+                       const float* targetFeatDev = nullptr, bool compat = false,
+                       const std::string& compatTrace = "", int compatGroup = 0) {
   Trunk t{};
+  t.compat = compat; t.compatTrace = compatTrace; t.compatGroup = compatGroup;
   t.n = (int)M.meta("batch.tokens");
   t.C = (int)M.meta("trunk.embedder.pairChannels");
   t.Cs = (int)M.meta("trunk.embedder.singleChannels");
@@ -648,6 +654,9 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
   if (t.native) { if (M.meta("batch.numMsa") >= 1024) t.S = t.P; t.drawn = t.P > 1; }
   t.slot = t.slot && t.drawn && !t.native;
+  // Reference shuffle reorders even a shallow alignment, never forces its
+  // query first and never fills per-chain gaps from other pool rows.
+  if (t.compat) { t.drawn = t.P > 0; t.slot = false; t.native = false; }
   t.Smax = t.S;
   if (t.slot) {
     lf::MsaPoolView pool;
@@ -740,7 +749,7 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
       lf::unpackMsaRow(pool, (size_t)chosen[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n,
                        t.hostPaired ? t.hostPaired + k * n : nullptr);
   }
-  *t.hostQuery = chosen[0] == 0;
+  *t.hostQuery = !chosen.empty() && chosen[0] == 0;
   const size_t bytes = (size_t)t.S * n * 4;
   CK(cudaMemcpyAsync(t.msaRows, t.hostRows, bytes, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(t.deletion, t.hostDeletion, bytes, cudaMemcpyHostToDevice, STREAM));
@@ -755,6 +764,21 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
 // rows for ever.
 inline void drawMsa(Trunk& t) {
   if (!t.drawn) return;
+  if (t.compat) {
+    const int32_t* packed = M.has("batch.msaPacked") ? M.i("batch.msaPacked") : nullptr;
+    const float* mask = packed ? nullptr : M.f("batch.msaMask");
+    const auto chosen = af3compat::msaSelectRows(static_cast<uint32_t>(t.drawSeed), t.pass, t.P, t.S, t.n,
+      [&](int r, int c) {
+        const size_t at = static_cast<size_t>(r) * t.n + c;
+        return packed ? static_cast<float>((static_cast<uint32_t>(packed[at]) >> 16) & 1U) : mask[at];
+      });
+    if (!t.compatTrace.empty()) {
+      const std::vector<uint32_t> rows(chosen.begin(), chosen.end());
+      af3compat::Trace(t.compatTrace, t.drawSeed, t.compatGroup).words("01_msa", t.pass, rows.data(), rows.size());
+    }
+    fillMsaRows(t, chosen);
+    return;
+  }
   if (t.slot) {
     const std::vector<int> chosen = lf::msaDrawRows(t.slotShuffle ? "pass" : "prefix", t.drawSeed, t.pass, t.P, t.S);
     const std::vector<int> src = lf::msaSlotSources(chosen, t.slotOcc, t.P, t.slotChains, t.drawSeed, t.pass, t.slotShuffle);

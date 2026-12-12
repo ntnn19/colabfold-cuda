@@ -319,9 +319,14 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
 // The defaults are the exponential update on the geometric schedule with churn - every fold's, the page's too
 // (webgpu/af3/fold.js DIFFUSION_DEFAULTS): 200 Euler steps' ligand geometry at 25, level elsewhere (docs/AF3.md).
 // --update=euler --schedule=karras is AlphaFold 3's own sampler, for an oracle comparison.
+// Added by Biomni: standalone opt-in sampler; ordinary native kernels stay intact.
+#include "red_compat_sampler.cuh"
 struct DiffusionOptions {
   // Added by Biomni: copied with the existing per-job sampler defaults.
   af3red::Options red;
+  bool compat = false;
+  std::string compatTrace;
+  int compatGroup = 0, compatPasses = 1, compatTemplateSlots = 4;
   bool geometric = true, exponential = true, churn = true;
   bool multistep = false;      // exponential with DPM-Solver++ 2M's extrapolation from the previous prediction
   double multistepBelow = 1e30;  // ...only at steps whose noise level (A) is below this; plain exponential above
@@ -341,6 +346,11 @@ struct DiffusionOptions {
 // caller fails the fold, or on a server the job, never the process
 inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   // Added by Biomni: strict ReD parsing, shared by cold and served jobs.
+  if (!strcmp(f, "--af3-red-compat")) { o.compat = true; return 1; }
+  if (!strncmp(f, "--af3-red-trace=", 16)) {
+    if (!f[16]) { fprintf(stderr, "--af3-red-trace needs a nonempty directory\n"); return -1; }
+    o.compatTrace = f + 16; return 1;
+  }
   std::string redError;
   if (int r = af3red::parseFlag(f, o.red, redError)) {
     if (r < 0) fprintf(stderr, "%s\n", redError.c_str());
@@ -403,6 +413,19 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                                  const std::function<void(const std::vector<float>&)>& onLevels = {},
                                  // Added by Biomni: null for the untouched ordinary/zero-weight path.
                                  const DiffusionOptions& opt = {}, af3red::DeviceBias* red = nullptr) {
+  // Added by Biomni: reject misuse here too, not only in the CLI driver.
+  if (opt.compat) {
+    if (seeds.empty() || opt.geometric || opt.exponential || opt.multistep ||
+        !opt.churn || opt.splitAt != 0 || !opt.motifFile.empty() || opt.stepScale != 0)
+      throw std::invalid_argument("AF3 compatibility requires a complete Euler/Karras seed batch");
+    const uint32_t seed = static_cast<uint32_t>(seeds.front());
+    for (size_t i = 0; i < seeds.size(); ++i)
+      if (seeds[i] != sampleSeed(seed, static_cast<int>(i)))
+        throw std::invalid_argument("AF3 compatibility requires sample-major seed + (sample << 32) ordering");
+    const auto key = af3compat::diffusionKey(seed, opt.compatPasses, opt.compatTemplateSlots);
+    return sampleCompat(steps, seeds, mask, denoiseFn, onLevels, opt.compatTrace,
+                        opt.compatGroup, key, red);
+  }
   int ns = (int)seeds.size();
   size_t atoms = mask.size(), n3 = atoms * 3, all3 = n3 * ns;
   // a model's own EDM constants where its dialect carries them (boltz2)

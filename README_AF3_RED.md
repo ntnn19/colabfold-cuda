@@ -1,6 +1,11 @@
 <!-- Added by Biomni -->
 # Experimental native AF3-ReD support
 
+**Historical v1 notes below. For the current standalone C++/CUDA compatibility
+implementation, executed GPU checks, commands and remaining parity limits,
+use `README_AF3_RED_V2.md` and the v2 validation ledger. Its status supersedes
+the old statements below about unimplemented compatible RNG and untested CUDA.**
+
 **Status: implemented in source; CPU tests pass; CUDA build and GPU inference
 remain unvalidated.** Do not use this as a validated production replacement
 until the GPU checks below pass on your host.
@@ -14,6 +19,65 @@ See `RED_NOTICE.md` and `RED_LICENSE` for original AF3-ReD attribution and
 non-commercial/share-alike terms. Existing model-weight terms still apply.
 All new code files and changed code blocks carry `Added by Biomni`.
 
+## Same-seed comparison with vanilla AF3-ReD
+
+**This is not a same-seed trajectory-compatible implementation of vanilla
+AF3-ReD. The confidence-mask fix below does not fix the general prediction
+mismatch.** In particular, Euler/Karras and `--msa-draw=pass` select analogous
+algorithms, not identical random draws. Active ReD now prints this limitation
+at run time.
+
+- `af3/src/sampler.cuh` uses a SplitMix64-based hash and Box-Muller transform
+  for initial/per-step atom noise, an `mt19937_64`/`normal_distribution` host
+  stream for rigid augmentation, and `seed + sample_index * 2^32` for samples.
+  Vanilla `diffusion_head.py` uses JAX split PRNG keys, shaped normal draws,
+  and split per-sample keys. Giving the two programs the same integer seed
+  therefore does not synchronize their initial noise, churn or augmentations,
+  even before repulsion has any history.
+- `cpp/featurise/msa_draw.h` uses its own partial shuffle and ascending selected
+  row indices. Vanilla `network/featurization.py` uses padding-consistent JAX
+  Gumbel sorting with row-mask logits. `--msa-draw=pass` disables native slot
+  filling; it does not reproduce vanilla's row choices/order.
+- Weight representation, model arithmetic and seed-dependent featurization
+  must also match before near-identical end-to-end outputs can be expected.
+  The native README describes int8 weight bundles and fast mixed-precision
+  inference. `--exact` changes native arithmetic but does not replace its
+  random streams, dequantize back to original weights, or reproduce JAX
+  featurization.
+
+### Confirmed source bug corrected
+
+`af3/src/red_state.h` previously averaged first-seed CA pLDDT in double
+precision. Vanilla `bias.create_plddt_mask` averages float32 confidence
+outputs in float32 and uses a strict cutoff. With five synthetic values
+`[60, 60, 60, 60, nextafter_float32(60, +inf)]`, the reference mean rounds to
+60 (excluded), while the old native mean is about 60.00000076 (included).
+That choice changes the frozen fit/force mask for every later seed.
+
+The native reduction and cutoff comparison now use float32. New tests call
+the actual `History::finishSeed` and unchanged extracted reference
+`create_plddt_mask` function body. Seven reference comparison cases failed
+before the correction and pass after it: three- and five-sample reductions
+at three dense layouts, plus a nonrepresentable cutoff/frozen-mask case.
+This is a threshold-edge correction, **not evidence that it caused the
+reported CRBN mismatch**. Reduction-order and backend differences elsewhere
+remain outside this patch's equivalence claim.
+
+### What still needs to be done for trajectory parity
+
+Compare the *first seed*, paired by seed/sample index rather than by winner:
+it has no repulsive history. First match the featurized arrays and trunk
+embeddings, then initial diffusion coordinates, rotations/translations and
+per-step noise, then each denoiser output, and finally later-seed bias
+gradients, masks and admission bits. A first-seed mismatch cannot be caused
+by the ReD history force.
+
+True same-seed parity requires a JAX-compatible key/draw path (including
+Haiku's key consumption and padded shapes), matching MSA selection and
+compatible weights/features. Those changes are **not implemented here**.
+No CRBN input, weights or paired outputs were supplied; no CUDA compiler/GPU
+was available. CUDA compilation and prediction-level parity remain untested.
+
 ## Build
 
 Use the usual upstream Linux/NVIDIA prerequisites (CUDA toolkit and cuBLAS,
@@ -23,7 +87,7 @@ Git metadata, compiled binaries, caches and model weights are not included.
 
 ```bash
 # Added by Biomni
-cd colabfold-cuda-red
+cd colabfold-cuda
 bash build.sh af3
 ./cf-af3 --help
 ```
@@ -165,11 +229,12 @@ bash af3/tests/run_red_cpu_tests.sh /path/to/af3_red/src/alphafold3/model/bias.p
 Results recorded during development:
 
 - Option tests passed in optimized and AddressSanitizer/UndefinedBehaviorSanitizer builds.
-- Six state cases / 304 checks passed in both optimized and sanitized builds.
-- Seven CPU parser/source-wiring checks passed.
-- Eight numerical test methods passed: 37 alignment comparisons and 60 gradient
-  comparisons against the supplied reference function bodies evaluated with
-  NumPy replacing `jnp`. This is **not JAX backend execution**.
+- Seven state cases / 311 checks passed in both optimized and sanitized builds.
+- Eight CPU parser/source-wiring checks passed.
+- Ten reference test methods passed: 37 alignment comparisons, 60 gradient
+  comparisons, and new first-seed float32 confidence-mask regressions against
+  the supplied reference function bodies evaluated with NumPy replacing `jnp`.
+  This is **not JAX backend execution**.
 - Maximum absolute gradient difference: `7.07673696e-07`.
 - Shared standalone C++ syntax and shell syntax checks passed.
 

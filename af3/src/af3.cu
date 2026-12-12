@@ -315,6 +315,36 @@ static int foldMain(int argc, char** argv) {
   } else {
     seedList.push_back(seed);
   }
+  // Compatibility is independent of bias activation, including weight zero.
+  // Keep native defaults unchanged; require explicit Euler/Karras settings.
+  if (!diffusion.compatTrace.empty() && !diffusion.compat) {
+    fprintf(stderr, "--af3-red-trace requires --af3-red-compat\n"); return 1;
+  }
+  if (diffusion.compat) {
+    try {
+      const std::string canonical = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+      if (canonical != "alphafold3" && canonical != "af3")
+        throw std::runtime_error("--af3-red-compat requires model family alphafold3 (af3)");
+      if (mg::WORLD != 1)
+        throw std::runtime_error("--af3-red-compat requires exactly one GPU; sample/pair sharding is unsupported");
+      if (diffusion.geometric || diffusion.exponential || diffusion.multistep)
+        throw std::runtime_error("--af3-red-compat requires --schedule=karras --update=euler");
+      if (!diffusion.churn || diffusion.splitAt != 0 || !diffusion.motifFile.empty())
+        throw std::runtime_error("--af3-red-compat requires churn, no split diffusion, and no motif constraints");
+      if (SAMPLER_SIGMA_MAX != 0 || diffusion.stepScale != 0)
+        throw std::runtime_error("--af3-red-compat does not support custom sigma/step overrides");
+      if (recycleTolerance != 0)
+        throw std::runtime_error("--af3-red-compat requires fixed recycling; remove --recycle-tolerance");
+      if (samples < 1 || steps < 1 || recycles < 0 || seedList.empty())
+        throw std::runtime_error("--af3-red-compat needs positive samples/steps and nonnegative recycles");
+      for (uint64_t s : seedList)
+        if (s > UINT32_MAX)
+          throw std::runtime_error("--af3-red-compat model seeds must fit uint32 (sample index occupies the high word)");
+      fprintf(stderr, "AF3 compatibility: reference-style stochastic path enabled; "
+                      "native unpadded MSA pool/featurization, floating-point reductions, and "
+                      "managed-key scheduling still require paired-reference validation.\n");
+    } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+  }
   // Added by Biomni: history is strictly per input/job and exists only for
   // ACTIVE bias. Ordinary and zero-weight single-seed folds bypass all ReD
   // restrictions, layout work, allocations, scheduling changes and kernels.
@@ -337,6 +367,10 @@ static int foldMain(int argc, char** argv) {
       redHistory = std::make_unique<af3red::History>(diffusion.red, std::move(layout));
       printf("AF3-ReD: enabled, weight %.6g sigma %.6g; %zu sequential seeds, %d samples per seed\n",
              diffusion.red.weight, diffusion.red.sigma, seedList.size(), samples);
+      // Added by Biomni: equal seeds do not synchronize native and JAX draws.
+      if (!diffusion.compat) fprintf(stderr, "AF3-ReD: native diffusion/MSA random streams are not JAX-compatible; "
+                      "same seeds do not imply matching vanilla AF3-ReD samples "
+                      "(including --msa-draw=pass).\n");
     } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
   }
   setAdaMode(M.flag("trunk.dialect.chaiAtomStack"));     // (chai-1's adaptive LayerNorm form, for every atom and token stack)
@@ -505,7 +539,7 @@ static int foldMain(int argc, char** argv) {
     return 1;
   }
   if (mg::WORLD > 1 && sh::ON) SHORT_PAIR_SHARE = mg::WORLD;      // (a rank holds its rows of the pair from here)
-  t = makeTrunk(nullptr, msaCap, fast, tfDev);
+  t = makeTrunk(nullptr, msaCap, fast, tfDev, diffusion.compat, diffusion.compatTrace);
   // (each pass's MSA rows are drawn from a seed's stream: the fold below runs a trunk a seed where they are - seedGroups)
   t.drawSeed = seedList[0];
   // (its atom encoder's scratch given back at once where the pair is large - nothing reads it once target_feat is
@@ -553,8 +587,9 @@ static int foldMain(int argc, char** argv) {
   std::vector<std::vector<uint64_t>> seedGroups;
   // (several GPUs keep one trunk: their ranks are dealt out of the trunk's pair once it is done - not yet a trunk a seed)
   // Added by Biomni: active ReD must finish a seed AND its confidence heads
-  // before the next seed. Null history leaves the original batching unchanged.
-  if (redHistory || ((t.drawn || mcPossible) && mg::WORLD == 1))
+  // before the next seed. Compatibility also needs full, single-seed groups,
+  // including an empty MSA; ordinary null-history batching is unchanged.
+  if (diffusion.compat || redHistory || ((t.drawn || mcPossible) && mg::WORLD == 1))
     for (uint64_t s : seedList) seedGroups.push_back({ s });
   else seedGroups.push_back(seedList);
   const int G = (int)seedGroups.size();
@@ -572,6 +607,7 @@ static int foldMain(int argc, char** argv) {
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
     t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
+    t.compatGroup = gi;
     t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
     if (gi == 0) {
@@ -659,7 +695,9 @@ static int foldMain(int argc, char** argv) {
       // tokens) lost its later passes' fresh MSA draws; against genuine OpenDDE on CASP17 30zr seed 106 (same draws,
       // fp32) the trunk was 1e-6 through pass 4 and 7.5e-2 at pass 5 (2026-12-05)
       t.pass = pass;
-      drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
+      // Added by Biomni: trace collisions/IO failures are per-job errors.
+      try { drawMsa(t); }           // before, never inside, the captured graph
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
       if (pass == 0) {
         if (fast) runTrunk<half>(t, trunkOracle ? seam : none); else runTrunk<float>(t, trunkOracle ? seam : none);
         afterPass(pass); if (converged(pass)) break; continue;
@@ -920,6 +958,25 @@ static int foldMain(int argc, char** argv) {
     NS = (int)mySeeds.size();
     // --motif=<file>: "<token> <atom> <x> <y> <z>" lines, each named atom of that token found among its dense slots
     DiffusionOptions dopt = diffusion;
+    dopt.compatGroup = gi;
+    if (dopt.compat) {
+      // Added by Biomni: native template "passes" can compress empty slots;
+      // managed Haiku RNG still consumes two keys for EACH padded template.
+      dopt.compatPasses = recycles + 1;
+      if (!M.has("template.templates") || M.meta("template.templates") < 0 ||
+          M.meta("template.templates") > 1024 ||
+          M.meta("template.templates") != std::floor(M.meta("template.templates"))) {
+        fprintf(stderr, "--af3-red-compat needs an integral padded template.templates dimension\n"); return 1;
+      }
+      dopt.compatTemplateSlots = static_cast<int>(M.meta("template.templates"));
+      fprintf(stderr, "AF3 compatibility: seed %u passes=%d padded_templates=%d; "
+                      "managed RNG: 1 + passes*(2*templates+4) keys precede diffusion.\n",
+              static_cast<uint32_t>(mySeeds.front()), dopt.compatPasses, dopt.compatTemplateSlots);
+    }
+    if (dopt.compat && (seedGroups[gi].size() != 1 || c0 != 0 || cn != static_cast<size_t>(samples) ||
+                        NS != samples || dealt)) {
+      fprintf(stderr, "--af3-red-compat requires one complete unsharded sample batch per seed\n"); return 1;
+    }
     if (!dopt.motifFile.empty()) {
       if (structural) { fprintf(stderr, "--motif: not on a model with structural tokens\n"); return 1; }
       std::ifstream mf(dopt.motifFile);
